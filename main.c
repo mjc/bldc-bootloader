@@ -123,6 +123,10 @@ static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len);
 void blink_led(int led, int blinks);
 void sleep(int time);
 
+static inline void feed_iwdg(void) {
+	IWDG->KR = 0xAAAAU;
+}
+
 // Private variables
 static uint8_t *new_app_addr;
 
@@ -146,6 +150,7 @@ static int16_t erase_app(uint32_t new_app_size) {
 
 	for (int i = 0;i < APP_SECTORS;i++) {
 		if (new_app_size > flash_addr[APP_BASE + i]) {
+			feed_iwdg();
 			int16_t res = FLASH_EraseSector(flash_sector[APP_BASE + i], ERASE_VOLTAGE_RANGE);
 			if (res != FLASH_COMPLETE) {
 				return res;
@@ -163,6 +168,7 @@ static int16_t erase_app_all(void) {
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 	for (int i = 0;i < APP_SECTORS;i++) {
+		feed_iwdg();
 		int16_t res = FLASH_EraseSector(flash_sector[APP_BASE + i], ERASE_VOLTAGE_RANGE);
 		if (res != FLASH_COMPLETE) {
 			return res;
@@ -177,6 +183,9 @@ static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
 	for (uint32_t i = 0;i < len;i++) {
+		if ((i & 0xFFU) == 0U) {
+			feed_iwdg();
+		}
 		int16_t res = FLASH_ProgramByte(flash_addr[APP_BASE] + offset + i, data[i]);
 		if (res != FLASH_COMPLETE) {
 			return res;
@@ -230,6 +239,7 @@ static int16_t write_new_app(void) {
 		uint8_t *input = new_app_addr + ind;
 
 		while (sunk < compressed_size) {
+			feed_iwdg();
 			HSD_sink_res sres;
 			sres = heatshrink_decoder_sink(&hsd, &input[sunk], compressed_size - sunk, &count);
 
@@ -292,6 +302,9 @@ void blink_led(int led, int blinks) {
 
 void sleep(int time) {
 	for (volatile int i = 0;i < time * 10000;i++) {
+		if ((i & 0x3FFF) == 0) {
+			feed_iwdg();
+		}
 		__NOP();
 	}
 
