@@ -16,6 +16,7 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 #include "ch.h"
 #include "hal.h"
 #include "stm32f4xx_conf.h"
@@ -38,6 +39,8 @@
 #define NEW_APP_BASE			8
 #define NEW_APP_SECTORS			3
 #define NEW_APP_MAX_SIZE		(3 * (1 << 17))
+#define NEW_APP_HEADER_SIZE		6U
+#define APP_MAX_SIZE			(ADDR_FLASH_SECTOR_8 - ADDR_FLASH_SECTOR_0)
 
 // Base address of the Flash sectors
 #define ADDR_FLASH_SECTOR_0     ((uint32_t)0x08000000) // Base @ of Sector 0, 16 Kbytes
@@ -117,11 +120,29 @@ static heatshrink_decoder hsd;
 
 // Private functions
 static void exit_bootloader(void);
+static bool valid_app_vectors(const uint8_t *vec, uint32_t image_len);
 static int16_t erase_app(uint32_t new_app_size);
 static int16_t erase_app_all(void);
-static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len);
+static __attribute__((noinline)) int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len);
+static int16_t poll_compressed_app(uint32_t *polled, bool write_flash, uint8_t vec[8]);
+static int16_t decode_compressed_app(uint8_t *input, uint32_t compressed_size, bool write_flash);
 void blink_led(int led, int blinks);
 void sleep(int time);
+
+static bool valid_app_vectors(const uint8_t *vec, uint32_t image_len) {
+	if (image_len < 10U || image_len > APP_MAX_SIZE) {
+		return false;
+	}
+	uint32_t msp, reset;
+	memcpy(&msp, vec, sizeof(msp));
+	memcpy(&reset, vec + 4, sizeof(reset));
+	bool msp_ok = (((msp > 0x20000000U && msp <= 0x20020000U) ||
+			(msp > 0x10000000U && msp <= 0x10010000U)) && (msp & 3U) == 0U);
+	uint32_t reset_addr = reset & ~1U;
+	return msp_ok && (reset & 1U) != 0U &&
+			reset_addr >= ADDR_FLASH_SECTOR_0 + 8U &&
+			reset_addr <= ADDR_FLASH_SECTOR_0 + image_len - 2U;
+}
 
 // Private variables
 static uint8_t *new_app_addr;
@@ -172,7 +193,11 @@ static int16_t erase_app_all(void) {
 	return FLASH_COMPLETE;
 }
 
-static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
+static __attribute__((noinline)) int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
+	if (offset > APP_MAX_SIZE || len > APP_MAX_SIZE - offset) {
+		return -4;
+	}
+
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
@@ -181,6 +206,85 @@ static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
 		if (res != FLASH_COMPLETE) {
 			return res;
 		}
+	}
+
+	return FLASH_COMPLETE;
+}
+
+static int16_t poll_compressed_app(uint32_t *polled, bool write_flash, uint8_t vec[8]) {
+	HSD_poll_res pres;
+	do {
+		uint8_t chunk[16];
+		size_t count = 0;
+		pres = heatshrink_decoder_poll(&hsd, chunk, sizeof(chunk), &count);
+		if (pres < 0) {
+			return -4;
+		}
+
+		if (count > APP_MAX_SIZE - *polled) {
+			return -4;
+		}
+
+		if (*polled < 8U) {
+			for (size_t i = 0; i < count && (*polled + i) < 8U; i++) {
+				vec[*polled + i] = chunk[i];
+			}
+		}
+
+		if (write_flash && count > 0) {
+			int16_t res = write_app_data(*polled, chunk, count);
+			if (res != FLASH_COMPLETE) {
+				return res;
+			}
+		}
+		*polled += count;
+	} while (pres == HSDR_POLL_MORE);
+
+	return FLASH_COMPLETE;
+}
+
+static int16_t decode_compressed_app(uint8_t *input, uint32_t compressed_size, bool write_flash) {
+	heatshrink_decoder_reset(&hsd);
+
+	uint8_t vec[8] = {0};
+	uint32_t sunk = 0;
+	uint32_t polled = 0;
+
+	while (sunk < compressed_size) {
+		size_t count = 0;
+		HSD_sink_res sres = heatshrink_decoder_sink(&hsd, &input[sunk], compressed_size - sunk, &count);
+		if (sres < 0) {
+			return -4;
+		}
+
+		sunk += count;
+
+		int16_t res = poll_compressed_app(&polled, write_flash, vec);
+		if (res != FLASH_COMPLETE) {
+			return res;
+		}
+	}
+
+	HSD_finish_res fres;
+	do {
+		fres = heatshrink_decoder_finish(&hsd);
+		if (fres < 0) {
+			return -4;
+		}
+		if (fres == HSDR_FINISH_MORE) {
+			uint32_t before = polled;
+			int16_t res = poll_compressed_app(&polled, write_flash, vec);
+			if (res != FLASH_COMPLETE) {
+				return res;
+			}
+			if (polled == before && hsd.input_size == 0) {
+				break;
+			}
+		}
+	} while (fres == HSDR_FINISH_MORE);
+
+	if (!valid_app_vectors(vec, polled)) {
+		return -4;
 	}
 
 	return FLASH_COMPLETE;
@@ -197,7 +301,7 @@ static int16_t write_new_app(void) {
 		size &= 0x00FFFFFF;
 	}
 
-	if (size > NEW_APP_MAX_SIZE) {
+	if (size > NEW_APP_MAX_SIZE - NEW_APP_HEADER_SIZE) {
 		return -1;
 	}
 
@@ -212,8 +316,16 @@ static int16_t write_new_app(void) {
 
 	int16_t res;
 	if (is_compressed) {
+		// Validate decompressed length and application vectors before erasing.
+		res = decode_compressed_app(new_app_addr + ind, size, false);
+		if (res != FLASH_COMPLETE) {
+			return res;
+		}
 		res = erase_app_all();
 	} else {
+		if (!valid_app_vectors(new_app_addr + ind, size)) {
+			return -4;
+		}
 		res = erase_app(size);
 	}
 	if (res != FLASH_COMPLETE) {
@@ -221,45 +333,7 @@ static int16_t write_new_app(void) {
 	}
 
 	if (is_compressed) {
-		heatshrink_decoder_reset(&hsd);
-
-		uint32_t compressed_size = size;
-		size_t count = 0;
-		uint32_t sunk = 0;
-		uint32_t polled = 0;
-		uint8_t *input = new_app_addr + ind;
-
-		while (sunk < compressed_size) {
-			HSD_sink_res sres;
-			sres = heatshrink_decoder_sink(&hsd, &input[sunk], compressed_size - sunk, &count);
-
-			if (sres < 0) {
-				return sres;
-			}
-
-			sunk += count;
-			if (sunk == compressed_size) {
-				heatshrink_decoder_finish(&hsd);
-			}
-
-			HSD_poll_res pres;
-			do {
-				uint8_t chunk[16];
-				pres = heatshrink_decoder_poll(&hsd, chunk, 16, &count);
-				if (pres < 0) {
-					return pres;
-				}
-
-				res = write_app_data(polled, chunk, count);
-				if (res != FLASH_COMPLETE) {
-					return res;
-				}
-				polled += count;
-			} while (pres == HSDR_POLL_MORE);
-			if (sunk == compressed_size) {
-				heatshrink_decoder_finish(&hsd);
-			}
-		}
+		res = decode_compressed_app(new_app_addr + ind, size, true);
 	} else {
 		res = write_app_data(0, new_app_addr + ind, size);
 	}
@@ -341,6 +415,9 @@ int main(void) {
 			exit_bootloader();
 		} else if (res == -3) {
 			blink_led(LED_RED, 5);
+			exit_bootloader();
+		} else if (res == -4) {
+			blink_led(LED_RED, 6);
 			exit_bootloader();
 		} else if (res == FLASH_COMPLETE) {
 			blink_led(LED_GREEN, 3);
