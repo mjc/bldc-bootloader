@@ -117,6 +117,7 @@ static heatshrink_decoder hsd;
 
 // Private functions
 static void exit_bootloader(void);
+static void flash_flush_caches(void);
 static int16_t erase_app(uint32_t new_app_size);
 static int16_t erase_app_all(void);
 static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len);
@@ -137,6 +138,20 @@ static void exit_bootloader(void) {
 	for(;;){};
 }
 
+static void flash_flush_caches(void) {
+	uint32_t acr = FLASH->ACR;
+	uint32_t enabled = acr & (FLASH_ACR_ICEN | FLASH_ACR_DCEN);
+	if (enabled) {
+		uint32_t disabled = acr & ~enabled;
+		FLASH->ACR = disabled;
+		FLASH->ACR = disabled | FLASH_ACR_ICRST | FLASH_ACR_DCRST;
+		FLASH->ACR = disabled;
+		FLASH->ACR = acr;
+		__DSB();
+		__ISB();
+	}
+}
+
 static int16_t erase_app(uint32_t new_app_size) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
@@ -144,32 +159,36 @@ static int16_t erase_app(uint32_t new_app_size) {
 
 	new_app_size += flash_addr[APP_BASE];
 
+	int16_t res = FLASH_COMPLETE;
 	for (int i = 0;i < APP_SECTORS;i++) {
 		if (new_app_size > flash_addr[APP_BASE + i]) {
-			int16_t res = FLASH_EraseSector(flash_sector[APP_BASE + i], ERASE_VOLTAGE_RANGE);
+			res = FLASH_EraseSector(flash_sector[APP_BASE + i], ERASE_VOLTAGE_RANGE);
 			if (res != FLASH_COMPLETE) {
-				return res;
+				break;
 			}
 		} else {
 			break;
 		}
 	}
 
-	return FLASH_COMPLETE;
+	flash_flush_caches();
+	return res;
 }
 
 static int16_t erase_app_all(void) {
 	FLASH_Unlock();
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+	int16_t res = FLASH_COMPLETE;
 	for (int i = 0;i < APP_SECTORS;i++) {
-		int16_t res = FLASH_EraseSector(flash_sector[APP_BASE + i], ERASE_VOLTAGE_RANGE);
+		res = FLASH_EraseSector(flash_sector[APP_BASE + i], ERASE_VOLTAGE_RANGE);
 		if (res != FLASH_COMPLETE) {
-			return res;
+			break;
 		}
 	}
 
-	return FLASH_COMPLETE;
+	flash_flush_caches();
+	return res;
 }
 
 static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
@@ -180,6 +199,12 @@ static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
 		int16_t res = FLASH_ProgramByte(flash_addr[APP_BASE] + offset + i, data[i]);
 		if (res != FLASH_COMPLETE) {
 			return res;
+		}
+	}
+
+	for (uint32_t i = 0;i < len;i++) {
+		if (*(const volatile uint8_t *)(flash_addr[APP_BASE] + offset + i) != data[i]) {
+			return -5;
 		}
 	}
 
