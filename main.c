@@ -16,6 +16,7 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 #include "ch.h"
 #include "hal.h"
 #include "stm32f4xx_conf.h"
@@ -176,10 +177,29 @@ static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
-	for (uint32_t i = 0;i < len;i++) {
-		int16_t res = FLASH_ProgramByte(flash_addr[APP_BASE] + offset + i, data[i]);
-		if (res != FLASH_COMPLETE) {
-			return res;
+	uint32_t base = flash_addr[APP_BASE] + offset;
+	uint32_t i = 0;
+
+	while (i < len) {
+		uint32_t addr = base + i;
+		if (((addr & 3U) == 0U) && (len - i >= 4U) && !(PWR->CSR & PWR_CSR_PVDO)) {
+			uint32_t word;
+			memcpy(&word, data + i, sizeof(word));
+			if (word != 0xFFFFFFFFU) {
+				int16_t res = FLASH_ProgramWord(addr, word);
+				if (res != FLASH_COMPLETE) {
+					return res;
+				}
+			}
+			i += 4U;
+		} else {
+			if (data[i] != 0xFFU) {
+				int16_t res = FLASH_ProgramByte(addr, data[i]);
+				if (res != FLASH_COMPLETE) {
+					return res;
+				}
+			}
+			i++;
 		}
 	}
 
@@ -244,8 +264,8 @@ static int16_t write_new_app(void) {
 
 			HSD_poll_res pres;
 			do {
-				uint8_t chunk[16];
-				pres = heatshrink_decoder_poll(&hsd, chunk, 16, &count);
+				uint8_t chunk[256];
+				pres = heatshrink_decoder_poll(&hsd, chunk, sizeof(chunk), &count);
 				if (pres < 0) {
 					return pres;
 				}
