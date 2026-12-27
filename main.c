@@ -142,11 +142,26 @@ static void flash_flush_caches(void) {
 	uint32_t acr = FLASH->ACR;
 	uint32_t enabled = acr & (FLASH_ACR_ICEN | FLASH_ACR_DCEN);
 	if (enabled) {
-		uint32_t disabled = acr & ~enabled;
+		uint32_t disabled = acr & ~(FLASH_ACR_ICEN | FLASH_ACR_DCEN |
+				FLASH_ACR_ICRST | FLASH_ACR_DCRST);
+		uint32_t reset = 0;
+		if (enabled & FLASH_ACR_ICEN) {
+			reset |= FLASH_ACR_ICRST;
+		}
+		if (enabled & FLASH_ACR_DCEN) {
+			reset |= FLASH_ACR_DCRST;
+		}
 		FLASH->ACR = disabled;
-		FLASH->ACR = disabled | FLASH_ACR_ICRST | FLASH_ACR_DCRST;
+		(void)FLASH->ACR;
+		__DSB();
+		FLASH->ACR = disabled | reset;
+		(void)FLASH->ACR;
+		__DSB();
 		FLASH->ACR = disabled;
-		FLASH->ACR = acr;
+		(void)FLASH->ACR;
+		__DSB();
+		FLASH->ACR = disabled | enabled;
+		(void)FLASH->ACR;
 		__DSB();
 		__ISB();
 	}
@@ -200,6 +215,10 @@ static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
 		if (res != FLASH_COMPLETE) {
 			return res;
 		}
+	}
+
+	if (len > 0) {
+		flash_flush_caches();
 	}
 
 	for (uint32_t i = 0;i < len;i++) {
