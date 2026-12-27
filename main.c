@@ -118,6 +118,7 @@ static heatshrink_decoder hsd;
 
 // Private functions
 static void exit_bootloader(void);
+static void pvd_init(void);
 static int16_t erase_app(uint32_t new_app_size);
 static int16_t erase_app_all(void);
 static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len);
@@ -136,6 +137,27 @@ static void exit_bootloader(void) {
 
 	__disable_irq();
 	for(;;){};
+}
+
+static void pvd_init(void) {
+	// Enable PWR peripheral clock and read back to synchronize per RM0090.
+	RCC->APB1ENR |= RCC_APB1ENR_PWREN;
+	(void)RCC->APB1ENR;
+
+	// Enable PVD at level 7 (RM0090 nominal ~2.9 V rising / ~2.8 V falling;
+	// DS8626 falling min 2.95 V, rising max 3.21 V) so PVDO == 0 guarantees
+	// VDD >= 2.7 V for 32-bit flash erase/program while preserving VOS.
+	uint32_t cr = PWR->CR;
+	cr &= ~PWR_CR_PLS;
+	cr |= PWR_CR_PLS_LEV7 | PWR_CR_PVDE;
+	PWR->CR = cr;
+	(void)PWR->CR;
+
+	// Allow PVD comparator to settle before sampling PWR_CSR_PVDO
+	// (~100 us minimum at 168 MHz ignoring loop overhead).
+	for (volatile uint32_t i = 0; i < 16800U; i++) {
+		__NOP();
+	}
 }
 
 static int16_t erase_app(uint32_t new_app_size) {
@@ -348,6 +370,9 @@ int main(void) {
 
 	LED_GREEN_OFF();
 	LED_RED_OFF();
+
+	// Enable PVD before any flash erase/program samples PWR_CSR_PVDO.
+	pvd_init();
 
 	// Up to 5 retries
 	for (int i = 0;i < 5;i++) {
