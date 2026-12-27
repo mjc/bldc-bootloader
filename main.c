@@ -16,6 +16,7 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 #include "ch.h"
 #include "hal.h"
 #include "stm32f4xx_conf.h"
@@ -117,6 +118,7 @@ static heatshrink_decoder hsd;
 
 // Private functions
 static void exit_bootloader(void);
+static void pvd_init(void);
 static int16_t erase_app(uint32_t new_app_size);
 static int16_t erase_app_all(void);
 static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len);
@@ -135,6 +137,27 @@ static void exit_bootloader(void) {
 
 	__disable_irq();
 	for(;;){};
+}
+
+static void pvd_init(void) {
+	// Enable PWR peripheral clock and read back to synchronize per RM0090.
+	RCC->APB1ENR |= RCC_APB1ENR_PWREN;
+	(void)RCC->APB1ENR;
+
+	// Enable PVD at level 7 (RM0090 nominal ~2.9 V rising / ~2.8 V falling;
+	// DS8626 falling min 2.95 V, rising max 3.21 V) so PVDO == 0 guarantees
+	// VDD >= 2.7 V for 32-bit flash erase/program while preserving VOS.
+	uint32_t cr = PWR->CR;
+	cr &= ~PWR_CR_PLS;
+	cr |= PWR_CR_PLS_LEV7 | PWR_CR_PVDE;
+	PWR->CR = cr;
+	(void)PWR->CR;
+
+	// Allow PVD comparator to settle before sampling PWR_CSR_PVDO
+	// (~100 us minimum at 168 MHz ignoring loop overhead).
+	for (volatile uint32_t i = 0; i < 16800U; i++) {
+		__NOP();
+	}
 }
 
 static int16_t erase_app(uint32_t new_app_size) {
@@ -176,10 +199,29 @@ static int16_t write_app_data(uint32_t offset, uint8_t *data, uint32_t len) {
 	FLASH_ClearFlag(FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR |
 			FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
-	for (uint32_t i = 0;i < len;i++) {
-		int16_t res = FLASH_ProgramByte(flash_addr[APP_BASE] + offset + i, data[i]);
-		if (res != FLASH_COMPLETE) {
-			return res;
+	uint32_t base = flash_addr[APP_BASE] + offset;
+	uint32_t i = 0;
+
+	while (i < len) {
+		uint32_t addr = base + i;
+		if (((addr & 3U) == 0U) && (len - i >= 4U) && !(PWR->CSR & PWR_CSR_PVDO)) {
+			uint32_t word;
+			memcpy(&word, data + i, sizeof(word));
+			if (word != 0xFFFFFFFFU) {
+				int16_t res = FLASH_ProgramWord(addr, word);
+				if (res != FLASH_COMPLETE) {
+					return res;
+				}
+			}
+			i += 4U;
+		} else {
+			if (data[i] != 0xFFU) {
+				int16_t res = FLASH_ProgramByte(addr, data[i]);
+				if (res != FLASH_COMPLETE) {
+					return res;
+				}
+			}
+			i++;
 		}
 	}
 
@@ -244,8 +286,8 @@ static int16_t write_new_app(void) {
 
 			HSD_poll_res pres;
 			do {
-				uint8_t chunk[16];
-				pres = heatshrink_decoder_poll(&hsd, chunk, 16, &count);
+				uint8_t chunk[256];
+				pres = heatshrink_decoder_poll(&hsd, chunk, sizeof(chunk), &count);
 				if (pres < 0) {
 					return pres;
 				}
@@ -328,6 +370,9 @@ int main(void) {
 
 	LED_GREEN_OFF();
 	LED_RED_OFF();
+
+	// Enable PVD before any flash erase/program samples PWR_CSR_PVDO.
+	pvd_init();
 
 	// Up to 5 retries
 	for (int i = 0;i < 5;i++) {
